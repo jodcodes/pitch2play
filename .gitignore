@@ -60,3 +60,6 @@ lerna-debug.log*
 # Crontab (personal scheduling, contains local paths)
 crontab
 cron.log
+
+# repo-local agent/tool state
+.claude/

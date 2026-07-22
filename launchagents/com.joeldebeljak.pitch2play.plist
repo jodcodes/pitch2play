@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.joeldebeljak.pitch2play</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/joeldebeljak/own_repos/music-curator/pitch2play/bin/pitch2play</string>
+    </array>
+
+    <!-- Same Sunday-12:00 schedule as the old crontab entry, but launchd
+         (unlike vanilla cron) runs a missed StartCalendarInterval job as
+         soon as the Mac wakes, instead of silently skipping it. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
+        <key>Hour</key>
+        <integer>12</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/joeldebeljak/own_repos/music-curator/pitch2play/logs/launchd.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/joeldebeljak/own_repos/music-curator/pitch2play/logs/launchd.stderr.log</string>
+</dict>
+</plist>
