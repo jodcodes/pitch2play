@@ -419,7 +419,7 @@ Common issues and their solutions.
 ## Getting Help
 
 1. **Check this guide** for your specific error
-2. **Search existing issues**: https://github.com/sokkohai/pitch2play/issues
+2. **Search existing issues**: https://github.com/jodcodes/pitch2play/issues
 3. **Check documentation**: `DEVELOPMENT.md`, `docs/ARCHITECTURE.md`
 4. **Create a new issue** with detailed information
 

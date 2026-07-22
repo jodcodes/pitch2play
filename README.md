@@ -23,7 +23,7 @@ Automatically creates Spotify playlists from Pitchfork's "10 Best Reviewed Album
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/sokkohai/pitch2play.git
+   git clone https://github.com/jodcodes/pitch2play.git
    cd pitch2play
    ```
 

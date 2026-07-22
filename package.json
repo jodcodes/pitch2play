@@ -32,12 +32,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sokkohai/pitchfork-newsletter-2-spotify-playlist.git"
+    "url": "https://github.com/jodcodes/pitchfork-newsletter-2-spotify-playlist.git"
   },
   "bugs": {
-    "url": "https://github.com/sokkohai/pitchfork-newsletter-2-spotify-playlist/issues"
+    "url": "https://github.com/jodcodes/pitchfork-newsletter-2-spotify-playlist/issues"
   },
-  "homepage": "https://github.com/sokkohai/pitchfork-newsletter-2-spotify-playlist#readme",
+  "homepage": "https://github.com/jodcodes/pitchfork-newsletter-2-spotify-playlist#readme",
   "engines": {
     "node": ">=16.0.0"
   },

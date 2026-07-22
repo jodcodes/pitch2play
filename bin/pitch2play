@@ -1,11 +1,21 @@
 #!/bin/bash
 set -e
 
+# Ensure Homebrew (where `node` lives on macOS) is on PATH for non-interactive
+# environments like cron, which only get a minimal PATH.
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
 # Get the real directory of this script (resolves symlinks)
 REAL_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$REAL_PATH")"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
+# Resolve absolute node binary (fall back to PATH lookup, then a hard default)
+NODE_BIN="$(command -v node || true)"
+if [ -z "$NODE_BIN" ]; then
+    NODE_BIN="/opt/homebrew/bin/node"
+fi
+
 # Execute from the project directory
 cd "$PROJECT_ROOT"
-exec node ./src/index.mjs "$@"
+exec "$NODE_BIN" ./src/index.mjs "$@"

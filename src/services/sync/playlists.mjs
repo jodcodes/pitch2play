@@ -22,7 +22,7 @@ import { getAccessTokenFromRefresh, loadRefreshToken, runInteractiveAuth } from 
 import { formatMonthYYYYMM, uniqueBy } from '../../utils/index.mjs';
 
 const PLAYLIST_PREFIX = 'Pitchfork Best Albums';
-const REPO_URL = 'https://github.com/sokkohai/pitch2play';
+const REPO_URL = 'https://github.com/jodcodes/pitch2play';
 
 /**
  * Create Spotify playlists from Pitchfork emails.
