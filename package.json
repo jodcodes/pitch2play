@@ -11,11 +11,11 @@
     "start": "node src/index.mjs",
     "auth": "node src/index.mjs --auth",
     "trash-move": "node src/index.mjs trash-move",
-    "test": "vitest",
-    "test:coverage": "vitest --coverage",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:watch": "vitest --watch",
-    "lint": "eslint src tests",
-    "lint:fix": "eslint src tests --fix",
+    "lint": "eslint --ext .mjs src tests",
+    "lint:fix": "eslint --ext .mjs src tests --fix",
     "format": "prettier --write \"src/**/*.{mjs,js}\" \"tests/**/*.{mjs,js}\""
   },
   "keywords": [
