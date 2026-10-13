@@ -6,7 +6,7 @@
 
 import logger from '../../logger.mjs';
 import { validateConfig } from '../../config.mjs';
-import { fetchAllMatchingEmails, moveEmailToTrash } from '../email/fetch.mjs';
+import { fetchAllMatchingEmails, isPitchforkNewsletterSender, moveEmailToTrash } from '../email/fetch.mjs';
 import { extractAlbumArtistPairs } from '../email/parser.mjs';
 import {
   getCurrentUserId,
@@ -28,16 +28,14 @@ const RETRY_DELAY_MS = 3000;
 
 /**
  * Decide whether an email should be trashed based on album success ratio.
- * An email is trashed when ALL albums were added, or after retries when
- * more than half were added.
+ * An email is trashed only when ALL albums were added.
  * @param {number} totalPairs - Total album-artist pairs in the email
  * @param {number} successfulPairs - Pairs found and added to Spotify
  * @returns {boolean} True if the email should be moved to trash
  */
 export function shouldTrashEmail(totalPairs, successfulPairs) {
   if (totalPairs === 0) return false;
-  if (successfulPairs === totalPairs) return true;
-  return successfulPairs > totalPairs / 2;
+  return successfulPairs === totalPairs;
 }
 
 /**
@@ -89,7 +87,7 @@ export async function syncPlaylistsFromEmails() {
     const monthToPairs = new Map();
 
     for (const mail of emails) {
-      if (!String(mail.from).toLowerCase().includes('newsletter@pitchfork.com')) {
+      if (!isPitchforkNewsletterSender(mail.from)) {
         continue;
       }
 
@@ -236,11 +234,7 @@ export async function syncPlaylistsFromEmails() {
 
       if (shouldTrashEmail(total, successful)) {
         uidsToTrash.push(uid);
-        if (successful === total) {
-          logger.info(`Email ${uid}: all ${total} albums added → trashing`);
-        } else {
-          logger.info(`Email ${uid}: ${successful}/${total} albums added (>half) → trashing`);
-        }
+        logger.info(`Email ${uid}: all ${total} albums added → trashing`);
       } else {
         uidsToKeep.push(uid);
         logger.warn(`Email ${uid}: only ${successful}/${total} albums added → keeping for next run`);

@@ -9,6 +9,20 @@ import logger from '../../logger.mjs';
 import { decodeMimeEncodedWords } from '../../utils/text.mjs';
 
 const BATCH_SIZE = 20; // Process emails in batches
+const PITCHFORK_NEWSLETTER_SENDERS = new Set([
+  'newsletter@pitchfork.com',
+  'newsletter@newsletter.pitchfork.com',
+]);
+
+/**
+ * Determine whether a From header belongs to an official Pitchfork newsletter sender.
+ * @param {string} from - Decoded From header
+ * @returns {boolean} Whether the sender is accepted
+ */
+export function isPitchforkNewsletterSender(from) {
+  const address = String(from).match(/<([^>]+)>/)?.[1] || String(from);
+  return PITCHFORK_NEWSLETTER_SENDERS.has(address.trim().toLowerCase());
+}
 
 /**
  * Open IMAP connection.
@@ -43,7 +57,11 @@ export async function fetchAllMatchingEmails() {
       imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err) => (err ? reject(err) : resolve()));
     });
 
-    const criteria = ['ALL', ['FROM', 'newsletter@pitchfork.com'], ['SUBJECT', '10 Best Reviewed Albums of the Week']];
+    const criteria = [
+      'ALL',
+      ['OR', ['FROM', 'newsletter@pitchfork.com'], ['FROM', 'newsletter@newsletter.pitchfork.com']],
+      ['SUBJECT', '10 Best Reviewed Albums of the Week'],
+    ];
 
     const uids = await new Promise((resolve, reject) => {
       imap.search(criteria, (err, results) => (err ? reject(err) : resolve(results || [])));

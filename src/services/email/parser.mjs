@@ -15,6 +15,9 @@ import logger from '../../logger.mjs';
  */
 export function extractAlbumArtistPairs(rawBody) {
   const pairs = [];
+  const body = /(?:=\r?\n|=[0-9A-Fa-f]{2})/.test(rawBody)
+    ? decodeQuotedPrintable(rawBody)
+    : rawBody;
 
   const addPair = (artist, album) => {
     let a = (artist || '').trim();
@@ -35,7 +38,7 @@ export function extractAlbumArtistPairs(rawBody) {
   };
 
   try {
-    const $ = loadHtml(rawBody, { decodeEntities: true });
+    const $ = loadHtml(body, { decodeEntities: true });
 
     // Primary: Card-specific parsing
     $('table.text_block.block-2').each((_, block) => {
@@ -59,6 +62,19 @@ export function extractAlbumArtistPairs(rawBody) {
 
       addPair(artist, album);
     });
+
+    if (pairs.length < 10) {
+      // Current Pitchfork cards place the artist as text immediately before
+      // the album title in an <em> element, without a dedicated artist link.
+      $('em').each((_, albumElement) => {
+        if (pairs.length >= 10) return;
+        const album = $(albumElement).text().trim();
+        const cardText = $(albumElement).closest('table').text().trim();
+        const albumIndex = cardText.lastIndexOf(album);
+        const artist = albumIndex > 0 ? cardText.slice(0, albumIndex).trim() : '';
+        addPair(artist, album);
+      });
+    }
 
     if (pairs.length < 10) {
       // Secondary: generic approach

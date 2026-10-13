@@ -31,6 +31,48 @@ describe('spotify-playlist-creator', () => {
       expect(pairs.length).toBe(0);
     });
 
+    it('should extract pairs from quoted-printable HTML email bodies', () => {
+      const quotedPrintableHtml = `
+        =3Ctable class=3D"text_block block-2"=3E
+          =3Ctr=3E=3Ctd=3E
+            =3Cp=3E=3Cstrong=3E=3Ca rel=3D"noopener"=3EArtist Name=3C/a=3E=3C/strong=3E=3C/p=3E
+            =3Cp=3E=3Cem=3EAlbum Name=3C/em=3E=3C/p=3E
+          =3C/td=3E=3C/tr=3E
+        =3C/table=3E
+      `;
+
+      expect(extractAlbumArtistPairs(quotedPrintableHtml)).toContainEqual({
+        artist: 'Artist Name',
+        album: 'Album Name',
+      });
+    });
+
+    it('should extract a card artist from text preceding an album title', () => {
+      const html = `
+        <table>
+          <tr><td>Artist Name <em>Album Name</em> By Reviewer / ROCK</td></tr>
+        </table>
+      `;
+
+      expect(extractAlbumArtistPairs(html)).toContainEqual({
+        artist: 'Artist Name',
+        album: 'Album Name',
+      });
+    });
+
+    it('should extract cards whose artist and album share the same name', () => {
+      const html = `
+        <table>
+          <tr><td>Same Name <em>Same Name</em> By Reviewer / ELECTRONIC</td></tr>
+        </table>
+      `;
+
+      expect(extractAlbumArtistPairs(html)).toContainEqual({
+        artist: 'Same Name',
+        album: 'Same Name',
+      });
+    });
+
     it('should deduplicate pairs', () => {
       const html = `
         <strong><a>Artist</a></strong>
