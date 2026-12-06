@@ -10,7 +10,11 @@ const LOG_LEVELS = {
   debug: 3,
 };
 
-let currentLevel = LOG_LEVELS[process.env.LOG_LEVEL || 'info'];
+const initialLevel = process.env.LOG_LEVEL || 'info';
+let currentLevel = Object.prototype.hasOwnProperty.call(LOG_LEVELS, initialLevel) ? LOG_LEVELS[initialLevel] : LOG_LEVELS.info;
+if (!Object.prototype.hasOwnProperty.call(LOG_LEVELS, initialLevel)) {
+  console.warn(`${new Date().toISOString()} [WARN] Invalid LOG_LEVEL; using info`, { level: initialLevel });
+}
 
 /**
  * Logs an error message with optional context.
@@ -19,7 +23,7 @@ let currentLevel = LOG_LEVELS[process.env.LOG_LEVEL || 'info'];
  */
 export function error(message, context = {}) {
   if (LOG_LEVELS.error <= currentLevel) {
-    console.error(`[ERROR] ${message}`, context);
+    console.error(`${new Date().toISOString()} [ERROR] ${message}`, context);
   }
 }
 
@@ -30,7 +34,7 @@ export function error(message, context = {}) {
  */
 export function warn(message, context = {}) {
   if (LOG_LEVELS.warn <= currentLevel) {
-    console.warn(`[WARN] ${message}`, context);
+    console.warn(`${new Date().toISOString()} [WARN] ${message}`, context);
   }
 }
 
@@ -41,7 +45,7 @@ export function warn(message, context = {}) {
  */
 export function info(message, context = {}) {
   if (LOG_LEVELS.info <= currentLevel) {
-    console.log(`[INFO] ${message}`, context);
+    console.log(`${new Date().toISOString()} [INFO] ${message}`, context);
   }
 }
 
@@ -52,7 +56,7 @@ export function info(message, context = {}) {
  */
 export function debug(message, context = {}) {
   if (LOG_LEVELS.debug <= currentLevel) {
-    console.debug(`[DEBUG] ${message}`, context);
+    console.debug(`${new Date().toISOString()} [DEBUG] ${message}`, context);
   }
 }
 
@@ -61,7 +65,7 @@ export function debug(message, context = {}) {
  * @param {string} level - One of: 'error', 'warn', 'info', 'debug'
  */
 export function setLevel(level) {
-  if (!(level in LOG_LEVELS)) {
+  if (!Object.prototype.hasOwnProperty.call(LOG_LEVELS, level)) {
     throw new Error(`Invalid log level: ${level}`);
   }
   currentLevel = LOG_LEVELS[level];

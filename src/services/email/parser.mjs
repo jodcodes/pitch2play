@@ -119,6 +119,7 @@ export function extractAlbumArtistPairs(rawBody) {
         
         const candidates = [alt, title].filter(Boolean);
         for (const txt of candidates) {
+          if (/^image may contain\b/i.test(txt)) continue;
           const m = txt.match(pat);
           if (m) {
             addPair(m[1], m[2]);

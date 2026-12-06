@@ -7,6 +7,7 @@
 import logger from '../../logger.mjs';
 import { validateConfig } from '../../config.mjs';
 import { fetchAllMatchingEmails, isPitchforkNewsletterSender, moveEmailToTrash } from '../email/fetch.mjs';
+import { checkPendingMove, beginPendingMove, finishPendingMove } from '../email/pending-move.mjs';
 import { extractAlbumArtistPairs } from '../email/parser.mjs';
 import {
   getCurrentUserId,
@@ -23,6 +24,7 @@ import { formatMonthYYYYMM, uniqueBy } from '../../utils/index.mjs';
 
 const PLAYLIST_PREFIX = 'Pitchfork Best Albums';
 const REPO_URL = 'https://github.com/jodcodes/pitch2play';
+const EXPECTED_ALBUMS = 10;
 const MAX_RETRIES = 2;
 const RETRY_DELAY_MS = 3000;
 
@@ -45,8 +47,8 @@ export function shouldTrashEmail(totalPairs, successfulPairs) {
  * @param {string} artist - Artist name
  * @returns {Promise<string|null>} Track URI or null
  */
-async function _searchAndGetTrackUri(accessToken, album, artist) {
-  const foundAlbum = await searchAlbum(accessToken, album, artist);
+async function _searchAndGetTrackUri(accessToken, album, artist, existingUris) {
+  const foundAlbum = await searchAlbum(accessToken, album, artist, existingUris);
   if (!foundAlbum) return null;
   return getAlbumFirstTrackUri(accessToken, foundAlbum.id);
 }
@@ -56,14 +58,15 @@ async function _searchAndGetTrackUri(accessToken, album, artist) {
  *
  * Emails are only moved to trash when ALL their albums were found and
  * added to Spotify. Albums that fail the initial search are retried up
- * to MAX_RETRIES times. After retries, an email is still trashed if
- * more than half of its albums were added.
+ * to MAX_RETRIES times. A newsletter is kept if fewer than ten albums
+ * were parsed, any album failed, or moving the email failed.
  *
  * @returns {Promise<void>}
  * @throws {Error} If workflow fails
  */
 export async function syncPlaylistsFromEmails() {
   try {
+    checkPendingMove();
     logger.info('Validating configuration...');
     validateConfig();
 
@@ -85,6 +88,7 @@ export async function syncPlaylistsFromEmails() {
     // Track which pairs come from which email (for per-email trash decisions)
     const emailUidToPairs = new Map();
     const monthToPairs = new Map();
+    let incomplete = false;
 
     for (const mail of emails) {
       if (!isPitchforkNewsletterSender(mail.from)) {
@@ -96,6 +100,7 @@ export async function syncPlaylistsFromEmails() {
 
       if (!pairs || pairs.length === 0) {
         logger.warn('Email has no album-artist pairs', { uid: mail.uid });
+        incomplete = true;
         continue;
       }
 
@@ -104,19 +109,23 @@ export async function syncPlaylistsFromEmails() {
       const existing = monthToPairs.get(monthStr) || [];
       monthToPairs.set(monthStr, existing.concat(pairs));
 
-      if (Number.isInteger(mail.uid)) {
-        emailUidToPairs.set(mail.uid, pairs);
+      if (Number.isInteger(mail.uid) && mail.uid > 0) {
+        emailUidToPairs.set(mail.uid, { pairs, monthStr, uidValidity: mail.uidValidity });
+      } else {
+        logger.warn('Email has no valid UID', { uid: mail.uid });
+        incomplete = true;
       }
     }
 
     if (monthToPairs.size === 0) {
+      if (incomplete) throw new Error('No usable albums in one or more newsletters');
       logger.info('No usable emails with album-artist pairs');
       return;
     }
 
     const accessToken = await getAccessTokenFromRefresh(refreshToken);
 
-    // Track which album keys were successfully found on Spotify
+    // Track only albums verified in their target playlist.
     const successfulAlbumKeys = new Set();
 
     for (const [monthStr, rawPairs] of monthToPairs.entries()) {
@@ -140,18 +149,19 @@ export async function syncPlaylistsFromEmails() {
       // First pass: search and collect
       const failedPairs = [];
       const toAdd = [];
+      const foundTracks = new Map();
 
       for (const { album, artist } of pairs) {
         const key = `${artist.toLowerCase()}::${album.toLowerCase()}`;
         try {
-          const firstTrackUri = await _searchAndGetTrackUri(accessToken, album, artist);
+          const firstTrackUri = await _searchAndGetTrackUri(accessToken, album, artist, existingUris);
           if (!firstTrackUri) {
             logger.warn('No album found', { artist, album });
             failedPairs.push({ artist, album });
             continue;
           }
 
-          successfulAlbumKeys.add(key);
+          foundTracks.set(key, firstTrackUri);
           if (!existingUris.has(firstTrackUri) && !toAdd.includes(firstTrackUri)) {
             toAdd.push(firstTrackUri);
           }
@@ -166,8 +176,6 @@ export async function syncPlaylistsFromEmails() {
       if (toAdd.length > 0) {
         await addTracksToPlaylist(accessToken, playlist.id, toAdd);
         logger.info('Tracks added to playlist', { playlist: playlist.name, count: toAdd.length });
-        await reorderPlaylistByDateAdded(accessToken, playlist.id);
-        logger.info('Playlist reordered', { playlist: playlist.name });
       } else {
         logger.info('No new tracks to add', { playlist: playlist.name });
       }
@@ -188,18 +196,19 @@ export async function syncPlaylistsFromEmails() {
         for (const { album, artist } of failedPairs) {
           const key = `${artist.toLowerCase()}::${album.toLowerCase()}`;
           try {
-            const firstTrackUri = await _searchAndGetTrackUri(accessToken, album, artist);
+            const firstTrackUri = await _searchAndGetTrackUri(accessToken, album, artist, existingUris);
             if (!firstTrackUri) {
               stillFailed.push({ artist, album });
               continue;
             }
 
-            successfulAlbumKeys.add(key);
+            foundTracks.set(key, firstTrackUri);
             if (!existingUris.has(firstTrackUri) && !retryToAdd.includes(firstTrackUri)) {
               retryToAdd.push(firstTrackUri);
             }
             logger.info('Album found on retry', { artist, album, retry: retry + 1 });
           } catch (e) {
+            logger.warn('Error processing album on retry', { artist, album, retry: retry + 1, error: e.message });
             stillFailed.push({ artist, album });
           }
         }
@@ -207,11 +216,18 @@ export async function syncPlaylistsFromEmails() {
         if (retryToAdd.length > 0) {
           await addTracksToPlaylist(accessToken, playlist.id, retryToAdd);
           logger.info('Retry tracks added', { playlist: playlist.name, count: retryToAdd.length });
-          await reorderPlaylistByDateAdded(accessToken, playlist.id);
         }
 
         failedPairs.length = 0;
         failedPairs.push(...stillFailed);
+      }
+
+      await reorderPlaylistByDateAdded(accessToken, playlist.id);
+      logger.info('Playlist order verified', { playlist: playlist.name });
+      const verifiedUris = await getPlaylistTrackUris(accessToken, playlist.id);
+      for (const [key, uri] of foundTracks) {
+        if (verifiedUris.has(uri)) successfulAlbumKeys.add(`${monthStr}::${key}`);
+        else logger.warn('Album track missing after playlist update', { playlist: playlist.name, albumKey: key, uri });
       }
 
       if (failedPairs.length > 0) {
@@ -226,27 +242,31 @@ export async function syncPlaylistsFromEmails() {
     const uidsToTrash = [];
     const uidsToKeep = [];
 
-    for (const [uid, pairs] of emailUidToPairs.entries()) {
+    for (const [uid, { pairs, monthStr, uidValidity }] of emailUidToPairs.entries()) {
       const total = pairs.length;
       const successful = pairs.filter((p) =>
-        successfulAlbumKeys.has(`${p.artist.toLowerCase()}::${p.album.toLowerCase()}`),
+        successfulAlbumKeys.has(`${monthStr}::${p.artist.toLowerCase()}::${p.album.toLowerCase()}`),
       ).length;
 
-      if (shouldTrashEmail(total, successful)) {
-        uidsToTrash.push(uid);
+      if (total === EXPECTED_ALBUMS && shouldTrashEmail(total, successful)) {
+        uidsToTrash.push({ uid, uidValidity });
         logger.info(`Email ${uid}: all ${total} albums added → trashing`);
       } else {
         uidsToKeep.push(uid);
-        logger.warn(`Email ${uid}: only ${successful}/${total} albums added → keeping for next run`);
+        incomplete = true;
+        logger.warn(`Email ${uid}: ${successful}/${total} albums added, ${EXPECTED_ALBUMS} expected → keeping for next run`);
       }
     }
 
-    for (const uid of uidsToTrash) {
+    for (const { uid, uidValidity } of uidsToTrash) {
       try {
-        await moveEmailToTrash(uid);
+        beginPendingMove(uid, uidValidity, { source: process.env.IMAP_MAILBOX || 'INBOX', target: process.env.TRASH_MAILBOX || 'Deleted Messages', host: 'imap.mail.me.com', user: process.env.EMAIL_USER });
+        await moveEmailToTrash(uid, uidValidity);
+        finishPendingMove();
         logger.info('Email moved to trash', { uid });
       } catch (e) {
-        logger.warn('Could not move email to trash', { uid, error: e.message });
+        logger.warn('Email move uncertain; check source and trash before retrying', { uid, error: e.message });
+        throw e;
       }
     }
 
@@ -254,6 +274,7 @@ export async function syncPlaylistsFromEmails() {
       logger.info('Emails kept for next run', { count: uidsToKeep.length, uids: uidsToKeep });
     }
 
+    if (incomplete) throw new Error('Playlist sync incomplete; see warnings');
     logger.info('Playlist sync completed successfully');
   } catch (err) {
     logger.error('Playlist sync failed', { error: err.message, stack: err.stack });

@@ -33,8 +33,9 @@ export async function getAccessTokenFromRefresh(refreshToken) {
   // Use basic auth encoding
   const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
   
+  let response;
   try {
-    const response = await fetch('https://accounts.spotify.com/api/token', {
+    response = await fetch('https://accounts.spotify.com/api/token', {
       method: 'POST',
       headers: {
         'Authorization': `Basic ${auth}`,
@@ -46,16 +47,14 @@ export async function getAccessTokenFromRefresh(refreshToken) {
       }).toString(),
     });
 
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Spotify token refresh failed (${response.status}): ${error}`);
-    }
-
-    const data = await response.json();
-    return data.access_token;
   } catch (err) {
-    throw new Error(`Failed to refresh access token: ${err.message}`);
+    throw new Error('Spotify token refresh failed: network request failed');
   }
+  if (!response.ok) throw new Error(`Spotify token refresh failed (${response.status})`);
+  let data;
+  try { data = await response.json(); } catch (err) { throw new Error('Spotify token refresh failed: invalid response'); }
+  if (typeof data?.access_token !== 'string' || !data.access_token) throw new Error('Spotify token refresh failed: access token missing');
+  return data.access_token;
 }
 
 /**

@@ -14,30 +14,36 @@
  */
 
 import 'dotenv/config';
+import { pathToFileURL } from 'node:url';
 import logger from './logger.mjs';
 import { syncPlaylistsFromEmails, setupOAuth } from './services/sync/playlists.mjs';
 import { moveEmailsToTrashCli } from './cli.mjs';
+import { withRunLock } from './utils/run-lock.mjs';
 
 const command = process.argv[2];
 const args = process.argv.slice(3);
 
 async function main() {
   try {
-    if (command === '--auth' || command === 'auth') {
+    if ((command === '--auth' || command === 'auth') && args.length === 0) {
       logger.info('Starting Spotify OAuth authentication');
-      await setupOAuth();
+      await withRunLock(() => setupOAuth());
     } else if (command === 'trash-move' || command === 'move-trash') {
       logger.info('Moving emails to trash', { argsCount: args.length });
-      await moveEmailsToTrashCli(args);
-    } else {
+      await withRunLock(() => moveEmailsToTrashCli(args));
+    } else if (command === undefined) {
       // Default: sync playlists
       logger.info('Creating Spotify playlists from Pitchfork emails');
-      await syncPlaylistsFromEmails();
+      await withRunLock(() => syncPlaylistsFromEmails());
+    } else {
+      throw new Error(`Unknown command or unexpected arguments: ${command}`);
     }
   } catch (err) {
     logger.error('Fatal error', { error: err.message });
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

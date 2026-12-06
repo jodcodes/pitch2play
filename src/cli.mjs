@@ -27,6 +27,10 @@ function _parseTrashMoveArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (['--user', '--password', '--host', '--source', '--target', '--uids', '--env-file'].includes(arg) &&
+        (!argv[i + 1] || argv[i + 1].startsWith('--'))) {
+      throw new Error(`Missing value for ${arg}`);
+    }
     if (arg === '--user') {
       args.user = argv[++i];
     } else if (arg === '--password') {
@@ -44,8 +48,10 @@ function _parseTrashMoveArgs(argv) {
     } else if (arg === '--env-file') {
       args.envFile = argv[++i];
     } else if (arg === '--help') {
-      _printTrashMoveHelp();
-      process.exit(0);
+      args.help = true;
+      return args;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
     }
   }
 
@@ -96,6 +102,7 @@ function _getEnvVar(key) {
  */
 export async function moveEmailsToTrashCli(argv) {
   const args = _parseTrashMoveArgs(argv);
+  if (args.help) { _printTrashMoveHelp(); return; }
 
   // Load env file if specified
   if (args.envFile && fs.existsSync(args.envFile)) {
@@ -128,11 +135,11 @@ export async function moveEmailsToTrashCli(argv) {
 
   const uids = args.uids
     .split(',')
-    .map((u) => u.trim())
-    .filter((u) => u);
+    .map((u) => u.trim());
 
-  if (uids.length === 0) {
-    throw new Error('No valid UIDs provided');
+  if (uids.some((u) => !/^[0-9]+$/.test(u) || Number(u) < 1 || Number(u) > 4294967295) ||
+      new Set(uids.map(Number)).size !== uids.length) {
+    throw new Error('UIDs must be distinct positive 32-bit integers');
   }
 
   let imap;
@@ -141,7 +148,7 @@ export async function moveEmailsToTrashCli(argv) {
     imap = await connect(args.host, user, password);
 
     logger.info('Moving UIDs to trash...', { count: uids.length, dryRun: args.dryRun });
-    const successCount = await moveUidsToTrash(imap, args.source, uids, args.target, args.dryRun);
+    const successCount = await moveUidsToTrash(imap, args.source, uids, args.target, args.dryRun, { host: args.host, user });
 
     logger.info('Trash move completed', { successCount, total: uids.length });
   } catch (err) {

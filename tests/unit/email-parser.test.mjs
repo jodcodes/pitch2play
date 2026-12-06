@@ -4,9 +4,18 @@
 
 import { describe, it, expect } from 'vitest';
 import { extractAlbumArtistPairs } from '../../src/services/email/parser.mjs';
+import { decodeQuotedPrintable } from '../../src/utils/text.mjs';
 
 describe('spotify-playlist-creator', () => {
   describe('extractAlbumArtistPairs', () => {
+    it('preserves decoded Unicode alongside quoted-printable bytes', () => {
+      expect(decodeQuotedPrintable('Café 🐈 and Nature=E2=80=99s Pill')).toBe('Café 🐈 and Nature’s Pill');
+      const html = '<table><tr><td>Wishy <em>Nature=E2=80=99s Pill</em></td></tr></table>';
+      expect(extractAlbumArtistPairs(html)).toContainEqual({ artist: 'Wishy', album: 'Nature’s Pill' });
+    });
+    it('ignores automatically generated image descriptions', () => {
+      expect(extractAlbumArtistPairs('<img alt="Image may contain: Person, Clothing, and Shoe">')).toEqual([]);
+    });
     it('should extract album-artist pairs from HTML', () => {
       const html = `
         <table class="text_block block-2">

@@ -138,6 +138,12 @@ The script uses IMAP, so it should work with most email providers. Update the IM
 | `SPOTIFY_CLIENT_SECRET` | Spotify app secret | `abcdef1234567890...` |
 | `SPOTIFY_REDIRECT_URI` | OAuth redirect URI | `http://localhost:3000/callback` |
 | `SPOTIFY_REFRESH_TOKEN` | Auto-generated during auth | `AQC...` |
+| `SPOTIFY_API_MODE` | Spotify app quota mode: `development` (default) or `extended` | `development` |
+
+Development Mode uses Spotify's 2026 playlist endpoints. For an Extended Quota
+Mode app, set `SPOTIFY_API_MODE=extended` to use its existing playlist API.
+The setting must match the app; the sync does not retry writes against a second
+endpoint when a request fails.
 
 ### Playlist Naming
 
@@ -156,12 +162,37 @@ Pitchfork Best Albums - YYYY-MM-DD
 
 ## 📝 Logging
 
-The script provides detailed logging:
+Messages include UTC timestamps. Info and debug output goes to stdout; warnings
+and errors go to stderr. The supplied launchd plist writes those streams to
+`logs/launchd.stdout.log` and `logs/launchd.stderr.log` respectively; the
+installed agent must use that plist and the directory must exist. `LOG_LEVEL`
+accepts `error`, `warn`, `info`, or `debug` (default `info`). An invalid value
+produces a warning and falls back to `info`.
+
+The script logs:
 - Email connection status
 - Albums found and processed
 - Spotify search results
 - Playlist creation/update status
 - Error messages and warnings
+
+The CLI uses `.state/active-run.lock` (or `PITCH2PLAY_STATE_DIR`) to prevent
+overlapping sync, authentication and `trash-move` runs. If a process terminates
+abruptly, the directory may remain and block the next run. Check the recorded
+PID and start time, confirm the original process and its children are no longer
+running, and inspect Spotify and the pending mail move before removing the lock.
+A PID alone is not proof that the original process is still running.
+
+Before moving a message, the sync and `trash-move` record a pending operation in
+`.state/pending-mail-move.json` (or in `PITCH2PLAY_STATE_DIR` when set). If the
+process stops or the move fails, later syncs and non-dry-run `trash-move` calls
+stop. Stop the scheduled job and confirm no Pitch2Play process is still running;
+then inspect the recorded UID and UID validity in both the source mailbox and
+trash. After resolving the uncertain outcome, remove the marker manually to
+allow the next run. A marker can also remain when failure happened before the
+move; review it just as carefully.
+Both move paths require IMAP `MOVE` or `UIDPLUS`, and check that the UID
+is no longer in the source mailbox. It does not verify the copy in trash.
 
 ## 🚨 Troubleshooting
 

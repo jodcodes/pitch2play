@@ -26,7 +26,9 @@ export function decodeQuotedPrintable(text) {
         continue;
       }
     }
-    bytes.push(decoded.charCodeAt(i));
+    const codePoint = decoded.codePointAt(i);
+    bytes.push(...Buffer.from(String.fromCodePoint(codePoint), 'utf8'));
+    if (codePoint > 0xffff) i++;
   }
 
   // Convert bytes to UTF-8 string

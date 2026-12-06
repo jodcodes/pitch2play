@@ -10,6 +10,17 @@ import { stripHtml } from '../../utils/text.mjs';
 
 const CHUNK_SIZE = 100; // Spotify API limit per request
 
+function apiMode() {
+  const mode = process.env.SPOTIFY_API_MODE || 'development';
+  if (!['development', 'extended'].includes(mode)) throw new Error('SPOTIFY_API_MODE must be development or extended');
+  return mode;
+}
+
+function playlistItemsUrl(playlistId) {
+  const resource = apiMode() === 'extended' ? 'tracks' : 'items';
+  return `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/${resource}`;
+}
+
 /**
  * Make authenticated Spotify API request.
  * @param {string} method - HTTP method
@@ -30,24 +41,16 @@ async function _spotifyRequest(method, url, accessToken, body = null) {
 
   if (body) {
     options.body = JSON.stringify(body);
-    logger.debug('Spotify request body', { body, bodyString: options.body });
   }
 
-  const res = await fetch(url, options);
+  let res;
+  try { res = await fetch(url, options); } catch (err) { throw new Error(`Spotify API ${method} request failed: network error`); }
   if (!res.ok) {
-    const error = await res.text();
-    logger.warn('Spotify API error', { 
-      status: res.status, 
-      url, 
-      method, 
-      error: error.substring(0, 200),
-      tokenLength: accessToken ? accessToken.length : 0,
-      body: typeof body === 'object' ? JSON.stringify(body) : body
-    });
-    throw new Error(`Spotify API error (${res.status}): ${error}`);
+    logger.warn('Spotify API error', { status: res.status, method, path: new URL(url).pathname });
+    throw new Error(`Spotify API error (${res.status})`);
   }
 
-  return res.json();
+  try { return await res.json(); } catch (err) { throw new Error(`Spotify API ${method} response was invalid JSON`); }
 }
 
 /**
@@ -69,16 +72,37 @@ export async function getCurrentUserId(accessToken) {
  */
 export async function findPlaylistByName(accessToken, name) {
   const userId = await getCurrentUserId(accessToken);
-  let url = `https://api.spotify.com/v1/users/${encodeURIComponent(userId)}/playlists?limit=50`;
+  apiMode();
+  let url = 'https://api.spotify.com/v1/me/playlists?limit=50';
+  let found = null;
+  let count = 0;
+  let total;
+  const visited = new Set();
 
   while (url) {
+    if (visited.has(url)) throw new Error('Repeated Spotify playlist page');
+    visited.add(url);
     const data = await _spotifyRequest('GET', url, accessToken);
-    const found = data.items?.find((p) => p.name === name);
-    if (found) return found;
+    if (!Array.isArray(data.items) || !Number.isInteger(data.total) || data.total < 0 ||
+        (total !== undefined && data.total !== total) || (data.next !== null && typeof data.next !== 'string')) {
+      throw new Error('Incomplete Spotify playlist listing');
+    }
+    total = data.total;
+    for (const playlist of data.items) {
+      if (!playlist?.id || typeof playlist.name !== 'string' || !playlist.owner?.id) {
+        throw new Error('Incomplete Spotify playlist entry');
+      }
+      if (playlist.name === name && playlist.owner.id === userId) {
+        if (found) throw new Error(`Multiple owned playlists named ${name}`);
+        found = playlist;
+      }
+    }
+    count += data.items.length;
     url = data.next;
   }
 
-  return null;
+  if (count !== total) throw new Error('Incomplete Spotify playlist listing');
+  return found;
 }
 
 /**
@@ -92,7 +116,7 @@ export async function findPlaylistByName(accessToken, name) {
 export async function createPlaylist(accessToken, userId, name, description) {
   return _spotifyRequest(
     'POST',
-    `https://api.spotify.com/v1/users/${encodeURIComponent(userId)}/playlists`,
+    apiMode() === 'extended' ? `https://api.spotify.com/v1/users/${encodeURIComponent(userId)}/playlists` : 'https://api.spotify.com/v1/me/playlists',
     accessToken,
     { name, description, public: false }
   );
@@ -104,19 +128,44 @@ export async function createPlaylist(accessToken, userId, name, description) {
  * @param {string} playlistId - Playlist ID
  * @returns {Promise<Set>} Set of track URIs
  */
-export async function getPlaylistTrackUris(accessToken, playlistId) {
-  const uris = new Set();
-  let url = `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100`;
+async function readPlaylistTracks(accessToken, playlistId) {
+  const items = [];
+  const snapshotUrl = `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}?fields=snapshot_id`;
+  const before = await _spotifyRequest('GET', snapshotUrl, accessToken);
+  if (!before.snapshot_id) throw new Error('Missing Spotify playlist snapshot');
+  const mode = apiMode();
+  let url = `${playlistItemsUrl(playlistId)}?limit=${mode === 'extended' ? 100 : 50}`;
+  let count = 0;
+  let total;
+  const visited = new Set();
 
   while (url) {
+    if (visited.has(url)) throw new Error('Repeated Spotify track page');
+    visited.add(url);
     const data = await _spotifyRequest('GET', url, accessToken);
-    for (const item of data.items || []) {
-      if (item.track?.uri) uris.add(item.track.uri);
+    if (!Array.isArray(data.items) || !Number.isInteger(data.total) || data.total < 0 ||
+        (total !== undefined && data.total !== total) || (data.next !== null && typeof data.next !== 'string')) {
+      throw new Error('Incomplete Spotify track listing');
     }
+    total = data.total;
+    for (const entry of data.items) {
+      const track = mode === 'extended' ? entry?.track : entry?.item;
+      if (typeof track?.uri !== 'string' || !track.uri) throw new Error('Missing Spotify track URI');
+      items.push({ track, added_at: entry.added_at });
+    }
+    count += data.items.length;
     url = data.next;
   }
 
-  return uris;
+  if (count !== total) throw new Error('Incomplete Spotify track listing');
+  const after = await _spotifyRequest('GET', snapshotUrl, accessToken);
+  if (before.snapshot_id !== after.snapshot_id) throw new Error('Spotify playlist changed while reading');
+  return { items, snapshot: before.snapshot_id };
+}
+
+export async function getPlaylistTrackUris(accessToken, playlistId) {
+  const { items } = await readPlaylistTracks(accessToken, playlistId);
+  return new Set(items.map((item) => item.track.uri));
 }
 
 /**
@@ -131,7 +180,7 @@ export async function addTracksToPlaylist(accessToken, playlistId, trackUris) {
     const chunk = trackUris.slice(i, i + CHUNK_SIZE);
     await _spotifyRequest(
       'POST',
-      `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks`,
+      playlistItemsUrl(playlistId),
       accessToken,
       { uris: chunk }
     );
@@ -146,39 +195,27 @@ export async function addTracksToPlaylist(accessToken, playlistId, trackUris) {
  * @returns {Promise<void>}
  */
 export async function reorderPlaylistByDateAdded(accessToken, playlistId) {
-  const tracks = [];
-  let url = `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100&fields=items(track(uri),added_at),next`;
-
-  while (url) {
-    const data = await _spotifyRequest('GET', url, accessToken);
-    for (const item of data.items || []) {
-      if (item.track?.uri) {
-        tracks.push({
-          uri: item.track.uri,
-          added_at: new Date(item.added_at),
-        });
-      }
-    }
-    url = data.next;
+  const { items, snapshot: initialSnapshot } = await readPlaylistTracks(accessToken, playlistId);
+  if (items.some((item) => typeof item.added_at !== 'string' || !Number.isFinite(Date.parse(item.added_at)))) {
+    throw new Error('Missing or invalid Spotify track date');
   }
-
-  if (tracks.length === 0) return;
-
-  tracks.sort((a, b) => b.added_at.getTime() - a.added_at.getTime());
-
-  const trackUris = tracks.map((t) => t.uri);
-  const rangeLength = trackUris.length;
-
-  await _spotifyRequest(
-    'PUT',
-    `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks`,
-    accessToken,
-    {
-      range_start: 0,
-      range_length: rangeLength,
-      insert_before: rangeLength,
-    }
-  );
+  const sorted = [...items].sort((a, b) => Date.parse(b.added_at) - Date.parse(a.added_at));
+  let snapshot = initialSnapshot;
+  for (let i = 0; i < sorted.length; i++) {
+    const from = items.indexOf(sorted[i]);
+    if (from === i) continue;
+    const result = await _spotifyRequest('PUT',
+      playlistItemsUrl(playlistId), accessToken,
+      { range_start: from, range_length: 1, insert_before: i, snapshot_id: snapshot });
+    if (!result.snapshot_id) throw new Error('Missing Spotify snapshot after reorder');
+    snapshot = result.snapshot_id;
+    items.splice(i, 0, items.splice(from, 1)[0]);
+  }
+  const verified = await readPlaylistTracks(accessToken, playlistId);
+  if (verified.items.length !== sorted.length) throw new Error('Spotify playlist reorder could not be verified: item count changed');
+  const mismatch = verified.items.findIndex((item, i) => item.track.uri !== sorted[i].track.uri || item.added_at !== sorted[i].added_at);
+  if (mismatch !== -1) throw new Error(`Spotify playlist reorder could not be verified: item order or date differs at position ${mismatch + 1}`);
+  if (verified.snapshot !== snapshot) logger.warn('Spotify snapshot changed; stable playlist contents match the expected order');
 }
 
 /**
@@ -188,9 +225,22 @@ export async function reorderPlaylistByDateAdded(accessToken, playlistId) {
  * @param {string} artist - Artist name
  * @returns {Promise<Object|null>} Album or null
  */
-export async function searchAlbum(accessToken, album, artist) {
-  const cleanAlbum = stripHtml(album).toLowerCase().trim();
-  const cleanArtist = stripHtml(artist).toLowerCase().trim();
+export async function searchAlbum(accessToken, album, artist, existingUris = new Set()) {
+  const normalizeName = (value) => stripHtml(value).normalize('NFC').replace(/[‘’]/g, "'").toLowerCase().trim();
+  const cleanAlbum = normalizeName(album);
+  const cleanArtist = normalizeName(artist);
+  if (!cleanAlbum || !cleanArtist) throw new Error('Album and artist are required');
+
+  if (['accolades', 'accolades ep'].includes(cleanAlbum) && cleanArtist === 'lydia loveless') {
+    const id = '0J7kGUV2WevEHEgsVBZx5W';
+    const approved = await _spotifyRequest('GET', `https://api.spotify.com/v1/albums/${id}`, accessToken);
+    if (approved.id !== id || normalizeName(approved.name || '') !== 'accolades' ||
+        approved.total_tracks !== 6 || !approved.artists?.some((entry) => normalizeName(entry.name || '') === cleanArtist)) {
+      throw new Error('Approved Lydia Loveless album metadata changed; inspect before syncing');
+    }
+    logger.info('Using approved album edition', { artist, album, spotifyAlbum: approved.name });
+    return approved;
+  }
 
   // Build search candidates with progressively looser criteria
   const candidates = [
@@ -206,6 +256,27 @@ export async function searchAlbum(accessToken, album, artist) {
     { album: null, artist: cleanArtist, weight: 5 },
   ];
 
+  const variants = new Map();
+  const candidateDetails = (albums) => [...albums.values()].map(({ id, name, total_tracks, release_date }) =>
+    ({ id, name, total_tracks, release_date }));
+  const alreadyPresent = async (albums) => {
+    if (!existingUris.size) return null;
+    const candidates = [...albums.values()];
+    const firstTracks = await Promise.all(candidates.map((candidate) => getAlbumFirstTrackUri(accessToken, candidate.id)));
+    if (firstTracks.some((uri) => !uri)) return null;
+    const matched = candidates.filter((_, index) => existingUris.has(firstTracks[index]));
+    if (matched.length !== 1) return null;
+    logger.info('Album edition identified by existing playlist track', { artist, album, spotifyAlbumId: matched[0].id });
+    return matched[0];
+  };
+  const baseTitle = (name) => name.replace(/\s*(?:[-–—]\s*)?\bep\s*$/i, '').trim();
+  const matchingTitle = (name) => {
+    const normalized = normalizeName(name);
+    if (baseTitle(normalized) === baseTitle(cleanAlbum)) return true;
+    const subtitle = normalized.match(/^(.*?)\s+\(([^()]*)\)$/);
+    return Boolean(subtitle && subtitle[1] === cleanAlbum &&
+      !/\b(live|deluxe|remaster\w*|remix\w*|edition|expanded|acoustic|bonus|version)\b/i.test(subtitle[2]));
+  };
   for (const { album: a, artist: ar } of candidates) {
     if (!a && !ar) continue; // Skip empty searches
     
@@ -230,29 +301,37 @@ export async function searchAlbum(accessToken, album, artist) {
     }
 
     const url = `https://api.spotify.com/v1/search?type=album&limit=10&q=${encodeURIComponent(q)}`;
-    try {
-      const data = await _spotifyRequest('GET', url, accessToken);
-      if (data.albums?.items?.length > 0) {
-        // For full searches, look for exact match
-        if (a && ar) {
-          const exact = data.albums.items.find((album) =>
-            album.name?.toLowerCase().includes(cleanAlbum.toLowerCase()) &&
-            album.artists?.some((artist) => artist.name?.toLowerCase().includes(cleanArtist.toLowerCase()))
-          );
-          if (exact) return exact;
-        }
-        
-        // Otherwise return first result
-        return data.albums.items[0];
-      }
-    } catch (e) {
-      if (!/maximum length of 250/i.test(String(e?.message))) {
-        logger.warn('Album search failed', { album: a, artist: ar, error: e.message });
-      }
-      continue;
+    const data = await _spotifyRequest('GET', url, accessToken);
+    if (!Array.isArray(data.albums?.items)) throw new Error('Incomplete Spotify album search results');
+    const matches = data.albums.items.filter((result) =>
+      typeof result?.id === 'string' && result.id &&
+      typeof result.name === 'string' && normalizeName(result.name) === cleanAlbum &&
+      result.artists?.some((entry) => typeof entry.name === 'string' && normalizeName(entry.name) === cleanArtist)
+    );
+    const exact = new Map(matches.map((result) => [result.id, result]));
+    if (exact.size > 1) {
+      const existing = data.albums.total === data.albums.items.length ? await alreadyPresent(exact) : null;
+      if (existing) return existing;
+      logger.warn('Album match ambiguous', { artist, album, candidates: candidateDetails(exact) });
+      return null;
+    }
+    if (exact.size === 1) return exact.values().next().value;
+    for (const result of data.albums.items) {
+      if (typeof result?.id !== 'string' || !result.id || typeof result.name !== 'string') continue;
+      const artists = (result.artists || []).filter((entry) => typeof entry?.name === 'string').map((entry) => normalizeName(entry.name));
+      const sameArtist = artists.includes(cleanArtist) && baseTitle(cleanAlbum) && matchingTitle(result.name);
+      const groupInTitle = normalizeName(result.name) === `${cleanArtist} ${cleanAlbum}` &&
+        artists.some((name) => name.split(/\s+/).length >= 2 && cleanArtist.startsWith(`${name} `));
+      if (sameArtist || groupInTitle) variants.set(result.id, result);
     }
   }
 
+  if (variants.size === 1) {
+    const result = variants.values().next().value;
+    logger.info('Album matched with title variation', { artist, album, spotifyAlbum: result.name });
+    return result;
+  }
+  if (variants.size > 1) logger.warn('Album match ambiguous', { artist, album, candidates: candidateDetails(variants) });
   return null;
 }
 

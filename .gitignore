@@ -63,3 +63,4 @@ cron.log
 
 # repo-local agent/tool state
 .claude/
+.state/

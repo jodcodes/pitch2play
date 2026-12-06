@@ -2,11 +2,13 @@
  * Email Trash Mover
  * 
  * Moves messages to trash folder via IMAP.
- * Uses UID MOVE if supported, otherwise falls back to COPY + mark \Deleted + EXPUNGE.
+ * Uses MOVE or the UIDPLUS-scoped fallback provided by node-imap.
  */
 
 import Imap from 'node-imap';
 import logger from '../../logger.mjs';
+import { checkPendingMove, beginPendingMove, finishPendingMove } from './pending-move.mjs';
+import { imapStep, safeImapError } from './imap-step.mjs';
 
 const DEFAULT_HOST = 'imap.mail.me.com';
 const DEFAULT_PORT = 993;
@@ -22,59 +24,23 @@ const TRASH_KEYWORDS = ['trash', 'deleted', 'papierkorb', 'gelöscht', 'eliminad
  * @throws {Error} If connection fails
  */
 export async function connect(host, user, password, port = DEFAULT_PORT) {
-  return new Promise((resolve, reject) => {
-    logger.info('Connecting to IMAP server', { host, user });
-    
-    const imap = new Imap({
+  logger.info('Connecting to IMAP server', { host, user });
+  const imap = new Imap({
       user,
       password,
       host,
       port,
       tls: true,
       autotls: 'required',
-    });
-
-    imap.once('ready', () => {
-      logger.info('IMAP connection established');
-      resolve(imap);
-    });
-
-    imap.once('error', (err) => {
-      logger.error('IMAP connection failed', { error: err.message });
-      reject(err);
-    });
-
-    imap.connect();
+      authTimeout: 30000,
+      socketTimeout: 60000,
   });
-}
-
-/**
- * Parse a single LIST response line.
- * @param {Buffer} lineBytes - Raw LIST response
- * @returns {Object} { flags, name }
- */
-function _parseListLine(lineBytes) {
+  imap.on('error', (err) => logger.error('IMAP connection error', { error: safeImapError(err).message }));
   try {
-    const line = lineBytes.toString();
-    const match = line.match(/\((?<flags>[^)]*)\).*"(?<name>.+)"\s*$/);
-    if (match) {
-      return {
-        flags: match.groups.flags.trim(),
-        name: match.groups.name.trim(),
-      };
-    }
-    const fallbackMatch = line.match(/"(?<name>[^"]+)"\s*$/);
-    if (fallbackMatch) {
-      return {
-        flags: null,
-        name: fallbackMatch.groups.name,
-      };
-    }
-    return { flags: null, name: null };
-  } catch (err) {
-    logger.warn('Failed to parse LIST line', { error: err.message });
-    return { flags: null, name: null };
-  }
+    await imapStep(imap, (resolve) => { imap.once('ready', resolve); imap.connect(); });
+    logger.info('IMAP connection established');
+    return imap;
+  } catch (err) { imap.destroy(); throw err; }
 }
 
 /**
@@ -83,17 +49,30 @@ function _parseListLine(lineBytes) {
  * @returns {Promise<Array>} Array of { flags, name }
  */
 async function _listMailboxes(imap) {
-  return new Promise((resolve, reject) => {
-    imap.list((err, boxes) => {
+  return imapStep(imap, (resolve, reject) => {
+    imap.getBoxes((err, boxes) => {
       if (err) {
         reject(new Error(`LIST failed: ${err.message}`));
         return;
       }
-      const parsed = boxes
-        .filter((line) => line)
-        .map((line) => _parseListLine(line))
-        .filter((item) => item.name);
-      resolve(parsed);
+      try {
+        const parsed = [];
+        const visit = (tree, prefix = '') => {
+          if (!tree || typeof tree !== 'object' || Array.isArray(tree)) throw new Error('Invalid mailbox listing');
+          for (const [name, box] of Object.entries(tree)) {
+            if (!box || !Array.isArray(box.attribs) || (box.children && typeof box.delimiter !== 'string')) {
+              throw new Error('Invalid mailbox entry');
+            }
+            const fullName = prefix + name;
+            if (!box.attribs.some((flag) => String(flag).toUpperCase() === '\\NOSELECT')) {
+              parsed.push({ name: fullName, flags: box.attribs });
+            }
+            if (box.children) visit(box.children, fullName + box.delimiter);
+          }
+        };
+        visit(boxes);
+        resolve(parsed);
+      } catch (error) { reject(error); }
     });
   });
 }
@@ -109,21 +88,14 @@ export async function findTrashFolder(imap) {
   const boxes = await _listMailboxes(imap);
   
   // Primary: look for special-use flags
-  for (const { flags, name } of boxes) {
-    if (flags && (flags.includes('\\Trash') || flags.includes('\\Deleted'))) {
-      logger.info('Found special-use trash folder', { name, flags });
-      return name;
-    }
-  }
+  const special = boxes.filter(({ flags }) => flags.some((flag) => String(flag).toLowerCase() === '\\trash'));
+  if (special.length > 1) throw new Error('Multiple special-use trash folders; specify a target');
+  if (special.length === 1) return special[0].name;
   
   // Secondary: name contains keyword
-  for (const { flags, name } of boxes) {
-    const nameLower = name.toLowerCase();
-    if (TRASH_KEYWORDS.some((k) => nameLower.includes(k))) {
-      logger.info('Found probable trash folder by name', { name, flags });
-      return name;
-    }
-  }
+  const named = boxes.filter(({ name }) => TRASH_KEYWORDS.some((keyword) => name.toLowerCase().includes(keyword)));
+  if (named.length > 1) throw new Error('Multiple possible trash folders; specify a target');
+  if (named.length === 1) return named[0].name;
   
   logger.info('No trash folder found via heuristics');
   return null;
@@ -146,11 +118,11 @@ export async function ensureMailbox(imap, target) {
   
   logger.info('Target mailbox not found; attempting to create', { target });
   
-  return new Promise((resolve) => {
-    imap.createBox(target, false, (err) => {
+  return imapStep(imap, (resolve, reject) => {
+    imap.addBox(target, (err) => {
       if (err) {
-        logger.error('Failed to create mailbox', { target, error: err.message });
-        resolve(false);
+        logger.error('Failed to create mailbox', { target, error: safeImapError(err).message });
+        reject(err);
       } else {
         logger.info('Mailbox created', { target });
         resolve(true);
@@ -165,13 +137,12 @@ export async function ensureMailbox(imap, target) {
  * @returns {boolean} True if MOVE is supported
  */
 function _supportsMove(imap) {
-  const caps = imap.serverCapabilities || [];
-  return caps.some((c) => c.toUpperCase() === 'MOVE');
+  return imap.serverSupports('MOVE') || imap.serverSupports('UIDPLUS');
 }
 
 /**
  * Move a single UID to target mailbox.
- * Uses UID MOVE if supported, otherwise COPY + mark \Deleted + EXPUNGE.
+ * Requires MOVE or UIDPLUS to avoid a mailbox-wide expunge.
  * @param {Object} imap - IMAP connection
  * @param {string} uid - Message UID
  * @param {string} target - Target mailbox
@@ -186,42 +157,12 @@ export async function moveUid(imap, uid, target, dryRun = false) {
     return true;
   }
 
-  if (_supportsMove(imap)) {
-    return new Promise((resolve) => {
-      imap.move(uid, target, (err) => {
-        if (err) {
-          logger.warn('MOVE failed; falling back to COPY+DELETE', { uid, error: err.message });
-          resolve(false);
-        } else {
-          logger.info('UID moved via MOVE', { uid });
-          resolve(true);
-        }
-      });
-    });
-  }
-
-  // Fallback: COPY, mark \Deleted, EXPUNGE
-  logger.info('Falling back to COPY + \\Deleted + EXPUNGE', { uid });
-  
-  try {
-    await new Promise((resolve, reject) => {
-      imap.copy(uid, target, (err) => (err ? reject(err) : resolve()));
-    });
-
-    await new Promise((resolve, reject) => {
-      imap.addFlags(uid, '\\Deleted', (err) => (err ? reject(err) : resolve()));
-    });
-
-    await new Promise((resolve, reject) => {
-      imap.expunge((err) => (err ? reject(err) : resolve()));
-    });
-
-    logger.info('UID moved via fallback', { uid });
-    return true;
-  } catch (err) {
-    logger.error('Fallback move failed', { uid, error: err.message });
-    return false;
-  }
+  if (!_supportsMove(imap)) throw new Error('IMAP server lacks MOVE and UIDPLUS; refusing unsafe mailbox-wide expunge');
+  await imapStep(imap, (resolve, reject) => {
+    imap.move(uid, target, (err) => (err ? reject(err) : resolve()));
+  });
+  logger.info('UID moved', { uid });
+  return true;
 }
 
 /**
@@ -233,22 +174,27 @@ export async function moveUid(imap, uid, target, dryRun = false) {
  * @param {boolean} dryRun - Don't perform actual changes
  * @returns {Promise<number>} Number of successfully moved UIDs
  */
-export async function moveUidsToTrash(imap, source, uids, target = null, dryRun = false) {
+export async function moveUidsToTrash(imap, source, uids, target = null, dryRun = false, context = {}) {
   if (!uids || uids.length === 0) {
     logger.error('No UIDs provided');
     throw new Error('No UIDs provided');
   }
+  if (!dryRun) checkPendingMove();
+  let validityChanged = false;
+  imap.on('uidvalidity', () => { validityChanged = true; });
 
   logger.info('Opening source mailbox', { source });
   
-  await new Promise((resolve, reject) => {
-    imap.openBox(source, false, (err) => (err ? reject(err) : resolve()));
+  const box = await imapStep(imap, (resolve, reject) => {
+    imap.openBox(source, false, (err, selected) => (err ? reject(err) : resolve(selected)));
   });
+  if (!dryRun && (!Number.isInteger(box?.uidvalidity) || box.uidvalidity <= 0)) throw new Error('Missing IMAP UID validity');
 
   let trashFolder = target;
   if (!trashFolder) {
     trashFolder = await findTrashFolder(imap);
     if (!trashFolder) {
+      if (dryRun) throw new Error('No trash folder found; dry run cannot create one');
       const fallback = 'INBOX/Trash';
       const created = await ensureMailbox(imap, fallback);
       if (!created) {
@@ -259,16 +205,23 @@ export async function moveUidsToTrash(imap, source, uids, target = null, dryRun 
   }
 
   logger.info('Using trash folder', { folder: trashFolder });
+  if (trashFolder === source) throw new Error('Source and target mailbox must differ');
+  if (!dryRun && !_supportsMove(imap)) throw new Error('IMAP server lacks MOVE and UIDPLUS; refusing unsafe mailbox-wide expunge');
 
   let successCount = 0;
   for (const uid of uids) {
-    try {
-      const ok = await moveUid(imap, uid, trashFolder, dryRun);
-      if (ok) successCount += 1;
-      await new Promise((resolve) => setTimeout(resolve, 200)); // Rate limit
-    } catch (err) {
-      logger.error('Error moving UID', { uid, error: err.message });
+    if (validityChanged) throw new Error('IMAP UID validity changed during move');
+    if (!dryRun) beginPendingMove(Number(uid), box.uidvalidity, { ...context, source, target: trashFolder });
+    const ok = await moveUid(imap, uid, trashFolder, dryRun);
+    if (!dryRun) {
+      const remaining = await imapStep(imap, (resolve, reject) => {
+        imap.search([['UID', Number(uid)]], (err, results) => (err ? reject(err) : resolve(results)));
+      });
+      if (validityChanged || !Array.isArray(remaining) || remaining.length !== 0) throw new Error('Email move could not be verified in source mailbox');
+      finishPendingMove();
     }
+    if (ok) successCount += 1;
+    await new Promise((resolve) => setTimeout(resolve, 200)); // Rate limit
   }
 
   return successCount;
@@ -280,8 +233,9 @@ export async function moveUidsToTrash(imap, source, uids, target = null, dryRun 
  * @returns {Promise<void>}
  */
 export async function closeConnection(imap) {
+  if (imap.state === 'disconnected' || imap.state === 'CLOSED') return;
   return new Promise((resolve) => {
+    imap.once('close', resolve);
     imap.end();
-    imap.state === 'CLOSED' ? resolve() : imap.once('close', resolve);
   });
 }

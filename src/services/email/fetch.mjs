@@ -7,6 +7,7 @@
 import Imap from 'node-imap';
 import logger from '../../logger.mjs';
 import { decodeMimeEncodedWords } from '../../utils/text.mjs';
+import { imapStep, safeImapError } from './imap-step.mjs';
 
 const BATCH_SIZE = 20; // Process emails in batches
 const PITCHFORK_NEWSLETTER_SENDERS = new Set([
@@ -38,11 +39,15 @@ export function openImapConnection() {
       port: 993,
       tls: true,
       autotls: 'required',
+      authTimeout: 30000,
+      socketTimeout: 60000,
     });
 
-    imap.once('ready', () => resolve(imap));
-    imap.once('error', (err) => reject(err));
-    imap.connect();
+    imap.on('error', (err) => logger.error('IMAP connection error', { error: safeImapError(err).message }));
+    imapStep(imap, (done) => {
+      imap.once('ready', done);
+      imap.connect();
+    }).then(() => resolve(imap), (err) => { imap.destroy(); reject(err); });
   });
 }
 
@@ -52,10 +57,14 @@ export function openImapConnection() {
  */
 export async function fetchAllMatchingEmails() {
   const imap = await openImapConnection();
+  let validityChanged = false;
+  imap.on('uidvalidity', () => { validityChanged = true; });
   try {
-    await new Promise((resolve, reject) => {
-      imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err) => (err ? reject(err) : resolve()));
+    const box = await imapStep(imap, (resolve, reject) => {
+      imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err, selected) => (err ? reject(err) : resolve(selected)));
     });
+    if (!Number.isInteger(box?.uidvalidity) || box.uidvalidity <= 0) throw new Error('Missing IMAP UID validity');
+    const uidValidity = box.uidvalidity;
 
     const criteria = [
       'ALL',
@@ -63,12 +72,14 @@ export async function fetchAllMatchingEmails() {
       ['SUBJECT', '10 Best Reviewed Albums of the Week'],
     ];
 
-    const uids = await new Promise((resolve, reject) => {
-      imap.search(criteria, (err, results) => (err ? reject(err) : resolve(results || [])));
+    const uids = await imapStep(imap, (resolve, reject) => {
+      imap.search(criteria, (err, results) => (err ? reject(err) : resolve(results)));
     });
 
-    if (!uids || uids.length === 0) {
-      imap.end();
+    if (!Array.isArray(uids) || uids.some((uid) => !Number.isInteger(uid) || uid <= 0) ||
+        new Set(uids).size !== uids.length) throw new Error('Invalid IMAP search results');
+    if (uids.length === 0) {
+      if (validityChanged) throw new Error('IMAP UID validity changed during fetch');
       return [];
     }
 
@@ -78,7 +89,7 @@ export async function fetchAllMatchingEmails() {
 
     for (let i = 0; i < uids.length; i += BATCH_SIZE) {
       const batch = uids.slice(i, i + BATCH_SIZE);
-      await new Promise((resolve, reject) => {
+      const messages = await imapStep(imap, (resolve, reject) => {
         const f = imap.fetch(batch, {
           bodies: ['HEADER.FIELDS (DATE SUBJECT FROM)', 'TEXT'],
           struct: true,
@@ -97,6 +108,7 @@ export async function fetchAllMatchingEmails() {
           msg.on('body', (stream, info) => {
             const chunks = [];
             stream.on('data', (chunk) => chunks.push(chunk));
+            stream.once('error', reject);
             stream.on('end', () => {
               const buffer = Buffer.concat(chunks).toString('utf8');
               if (info.which && String(info.which).toUpperCase().includes('HEADER')) {
@@ -110,73 +122,71 @@ export async function fetchAllMatchingEmails() {
           msg.once('end', () => {
             messages.push(agg);
           });
+          msg.once('error', reject);
         });
 
         f.once('error', (err) => reject(err));
-        f.once('end', () => {
-          for (const { uid, headers, body } of messages) {
-            const validUid = Number.isInteger(uid) ? uid : (typeof uid === 'number' && !isNaN(uid) ? Math.trunc(uid) : null);
-
-            const dateMatch = headers.match(/^Date:\s*(.*)$/im);
-            const fromMatch = headers.match(/^From:\s*(.*)$/im);
-            const subjectMatch = headers.match(/^Subject:\s*(.*)$/im);
-
-            const date = dateMatch ? new Date(dateMatch[1]) : new Date();
-            const from = decodeMimeEncodedWords(fromMatch ? fromMatch[1] : '');
-            const subject = decodeMimeEncodedWords(subjectMatch ? subjectMatch[1] : '');
-
-            emails.push({ uid: validUid, date, from, subject, body });
-          }
-          resolve();
-        });
+        f.once('end', () => resolve(messages));
       });
+      const received = new Set(messages.map((message) => message.uid));
+      if (messages.length !== batch.length || received.size !== batch.length || batch.some((uid) => !received.has(uid))) {
+        throw new Error('Incomplete IMAP message batch');
+      }
+      for (const { uid, headers, body } of messages) {
+        const unfolded = headers.replace(/\r?\n[ \t]+/g, ' ');
+        const dateMatch = unfolded.match(/^Date:[ \t]*(.*)$/im);
+        const fromMatch = unfolded.match(/^From:[ \t]*(.*)$/im);
+        const subjectMatch = unfolded.match(/^Subject:[ \t]*(.*)$/im);
+        const date = dateMatch && new Date(dateMatch[1]);
+        if (!date || !Number.isFinite(date.getTime()) || !fromMatch?.[1]?.trim() || !subjectMatch?.[1]?.trim() || !body.trim()) {
+          throw new Error(`Incomplete IMAP message ${uid}`);
+        }
+        emails.push({ uid, uidValidity, date, from: decodeMimeEncodedWords(fromMatch[1]), subject: decodeMimeEncodedWords(subjectMatch[1]), body });
+      }
     }
 
-    imap.end();
+    if (validityChanged) throw new Error('IMAP UID validity changed during fetch');
     return emails;
-  } catch (err) {
+  } finally {
     imap.end();
-    throw err;
   }
 }
 
 /**
  * Move email to trash.
  * @param {number} uid - Email UID
+ * @param {number} uidValidity - UID validity from the original mailbox selection
  * @returns {Promise<boolean>} Success
  */
-export async function moveEmailToTrash(uid) {
+export async function moveEmailToTrash(uid, uidValidity) {
   if (!Number.isInteger(uid) || uid <= 0) {
     throw new Error(`Invalid UID: ${uid}`);
   }
+  if (!Number.isInteger(uidValidity) || uidValidity <= 0) throw new Error('Invalid IMAP UID validity');
   const imap = await openImapConnection();
+  let validityChanged = false;
+  imap.on('uidvalidity', () => { validityChanged = true; });
   try {
-    await new Promise((resolve, reject) => {
-      imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err) => (err ? reject(err) : resolve()));
+    const box = await imapStep(imap, (resolve, reject) => {
+      imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err, selected) => (err ? reject(err) : resolve(selected)));
     });
+    if (validityChanged || box?.uidvalidity !== uidValidity) throw new Error('IMAP UID validity changed; refusing to move email');
+    if (!imap.serverSupports('MOVE') && !imap.serverSupports('UIDPLUS')) {
+      throw new Error('IMAP server lacks MOVE and UIDPLUS; refusing unsafe mailbox-wide expunge');
+    }
 
     const trashMailbox = process.env.TRASH_MAILBOX || 'Deleted Messages';
-    await new Promise((resolve, reject) => {
+    await imapStep(imap, (resolve, reject) => {
       imap.move([uid], trashMailbox, (err) => (err ? reject(err) : resolve()));
     });
-    imap.end();
-    return true;
-  } catch (err) {
-    // Try fallback trash folder
-    try {
-      await new Promise((resolve, reject) => {
-        imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err) => (err ? reject(err) : resolve()));
-      });
-      await new Promise((resolve, reject) => {
-        imap.move([uid], 'Trash', (err) => (err ? reject(err) : resolve()));
-      });
-      imap.end();
-      return true;
-    } catch (e2) {
-      try {
-        imap.end();
-      } catch {}
-      throw e2;
+    const remaining = await imapStep(imap, (resolve, reject) => {
+      imap.search([['UID', uid]], (err, results) => (err ? reject(err) : resolve(results)));
+    });
+    if (validityChanged || !Array.isArray(remaining) || remaining.length !== 0) {
+      throw new Error('Email move could not be verified in source mailbox');
     }
+    return true;
+  } finally {
+    imap.end();
   }
 }
