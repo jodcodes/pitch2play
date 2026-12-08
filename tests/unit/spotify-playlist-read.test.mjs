@@ -151,26 +151,26 @@ describe('Spotify album search', () => {
   it('does not choose between exact matches with different album IDs', async () => {
     const items = [1, 2].map((id) => ({ id: String(id), name: 'Album', artists: [{ name: 'Artist' }] }));
     responses({ albums: { items } });
-    expect(await searchAlbum('token', 'Album', 'Artist')).toBeNull();
+    expect(await searchAlbum('token', 'Album', 'Artist')).toEqual({ ambiguous: true });
   });
 
   it('uses an existing first track only when it uniquely identifies an album edition', async () => {
     const items = [1, 2].map((id) => ({ id: String(id), name: 'Album', artists: [{ name: 'Artist' }] }));
     responses({ albums: { items, total: 2 } }, { items: [{ uri: 'spotify:track:one' }] }, { items: [{ uri: 'spotify:track:two' }] });
     expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:one']))).toEqual(items[0]);
-    responses({ albums: { items, total: 2 } }, { items: [{ uri: 'spotify:track:same' }] }, { items: [{ uri: 'spotify:track:same' }] });
-    expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:same']))).toBeNull();
+    responses({ albums: { items, total: 2 } }, { items: [{ uri: 'spotify:track:same' }] }, { items: [{ uri: 'spotify:track:same' }] }, { items: [{ uri: 'spotify:track:same' }] }, { items: [{ uri: 'spotify:track:same' }] });
+    expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:same']))).toEqual(items[0]);
     responses({ albums: { items, total: 3 } });
-    expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:one']))).toBeNull();
-    responses({ albums: { items, total: 2 } }, { items: [{ uri: 'spotify:track:one' }] }, { items: [] });
-    expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:one']))).toBeNull();
+    expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:one']))).toEqual({ ambiguous: true });
+    responses({ albums: { items, total: 2 } }, { items: [{ uri: 'spotify:track:one' }] }, { items: [] }, { items: [{ uri: 'spotify:track:one' }] }, { items: [] });
+    expect(await searchAlbum('token', 'Album', 'Artist', new Set(['spotify:track:one']))).toEqual({ ambiguous: true });
   });
 
   it('logs reviewable metadata for ambiguous album candidates', async () => {
     const warn = vi.spyOn(logger, 'warn');
     const items = [1, 2].map((id) => ({ id: String(id), name: 'Album', total_tracks: 6, release_date: '2026-01-01', artists: [{ name: 'Artist' }] }));
     responses({ albums: { items } });
-    expect(await searchAlbum('token', 'Album', 'Artist')).toBeNull();
+    expect(await searchAlbum('token', 'Album', 'Artist')).toEqual({ ambiguous: true });
     expect(warn).toHaveBeenCalledWith('Album match ambiguous', expect.objectContaining({
       candidates: expect.arrayContaining([expect.objectContaining({ id: '1', name: 'Album', total_tracks: 6, release_date: '2026-01-01' })]),
     }));
@@ -179,7 +179,13 @@ describe('Spotify album search', () => {
   it('does not select between different possible editions', async () => {
     const items = [1, 2].map((id) => ({ id: String(id), name: 'Album', artists: [{ name: 'Artist' }] }));
     for (let i = 0; i < 5; i++) responses({ albums: { items } });
-    expect(await searchAlbum('token', 'Album EP', 'Artist')).toBeNull();
+    expect(await searchAlbum('token', 'Album EP', 'Artist')).toEqual({ ambiguous: true });
+  });
+
+  it('accepts multiple editions only when they have the same first track', async () => {
+    const items = [1, 2].map((id) => ({ id: String(id), name: 'Album', artists: [{ name: 'Artist' }] }));
+    responses({ albums: { items, total: 2 } }, { items: [{ uri: 'spotify:track:same' }] }, { items: [{ uri: 'spotify:track:same' }] });
+    expect(await searchAlbum('token', 'Album', 'Artist')).toEqual(items[0]);
   });
 
   it('uses the approved six-track Lydia Loveless EP only after validating Spotify metadata', async () => {

@@ -259,6 +259,11 @@ export async function searchAlbum(accessToken, album, artist, existingUris = new
   const variants = new Map();
   const candidateDetails = (albums) => [...albums.values()].map(({ id, name, total_tracks, release_date }) =>
     ({ id, name, total_tracks, release_date }));
+  const sameFirstTrack = async (albums) => {
+    const candidates = [...albums.values()];
+    const tracks = await Promise.all(candidates.map((candidate) => getAlbumFirstTrackUri(accessToken, candidate.id)));
+    return tracks[0] && tracks.every((track) => track === tracks[0]) ? candidates[0] : null;
+  };
   const alreadyPresent = async (albums) => {
     if (!existingUris.size) return null;
     const candidates = [...albums.values()];
@@ -312,8 +317,10 @@ export async function searchAlbum(accessToken, album, artist, existingUris = new
     if (exact.size > 1) {
       const existing = data.albums.total === data.albums.items.length ? await alreadyPresent(exact) : null;
       if (existing) return existing;
+      const equivalent = data.albums.total === data.albums.items.length ? await sameFirstTrack(exact) : null;
+      if (equivalent) return equivalent;
       logger.warn('Album match ambiguous', { artist, album, candidates: candidateDetails(exact) });
-      return null;
+      return { ambiguous: true };
     }
     if (exact.size === 1) return exact.values().next().value;
     for (const result of data.albums.items) {
@@ -331,7 +338,10 @@ export async function searchAlbum(accessToken, album, artist, existingUris = new
     logger.info('Album matched with title variation', { artist, album, spotifyAlbum: result.name });
     return result;
   }
-  if (variants.size > 1) logger.warn('Album match ambiguous', { artist, album, candidates: candidateDetails(variants) });
+  if (variants.size > 1) {
+    logger.warn('Album match ambiguous', { artist, album, candidates: candidateDetails(variants) });
+    return { ambiguous: true };
+  }
   return null;
 }
 

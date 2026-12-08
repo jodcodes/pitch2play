@@ -30,6 +30,7 @@ describe('newsletter sync status', () => {
     vi.clearAllMocks();
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pitch2play-test-'));
     vi.stubEnv('PITCH2PLAY_STATE_DIR', stateDir);
+    vi.stubEnv('IMAP_MAILBOX', 'INBOX');
     searchAlbum.mockImplementation(async (_token, album) => ({ id: album }));
     getPlaylistTrackUris.mockImplementation(async () => new Set(pairs(10).map((p) => p.album)));
     fetchAllMatchingEmails.mockResolvedValue([{ uid: 123, uidValidity: 42, from: 'newsletter@pitchfork.com', date: '2026-11-01', body: '' }]);
@@ -54,7 +55,7 @@ describe('newsletter sync status', () => {
     extractAlbumArtistPairs.mockReturnValue(pairs(10));
     getPlaylistTrackUris.mockResolvedValueOnce(new Set());
     await expect(syncPlaylistsFromEmails()).resolves.toBeUndefined();
-    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42);
+    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42, 'INBOX');
     expect(fs.existsSync(path.join(stateDir, 'pending-mail-move.json'))).toBe(false);
   });
 
@@ -79,13 +80,35 @@ describe('newsletter sync status', () => {
     ]);
     extractAlbumArtistPairs.mockReturnValue(pairs(10));
     searchAlbum.mockImplementation(async (_token, album) => {
-      if (album === 'Album 0' && searchAlbum.mock.calls.filter((call) => call[1] === album).length > 1) return null;
+      if (album === 'Album 0' && searchAlbum.mock.calls.filter((call) => call[1] === album).length > 1) throw new Error('Spotify error');
       return { id: album };
     });
     await expect(syncPlaylistsFromEmails()).rejects.toThrow();
-    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42);
-    expect(moveEmailToTrash).not.toHaveBeenCalledWith(124, 42);
+    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42, 'INBOX');
+    expect(moveEmailToTrash).not.toHaveBeenCalledWith(124, 42, 'INBOX');
   }, 20000);
+
+  it('moves a newsletter after an album is confirmed missing', async () => {
+    extractAlbumArtistPairs.mockReturnValue(pairs(10));
+    searchAlbum.mockImplementation(async (_token, album) => album === 'Album 0' ? null : { id: album });
+    await expect(syncPlaylistsFromEmails()).resolves.toBeUndefined();
+    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42, 'INBOX');
+  }, 20000);
+
+  it('keeps a newsletter if an album remains ambiguous', async () => {
+    extractAlbumArtistPairs.mockReturnValue(pairs(10));
+    searchAlbum.mockImplementation(async (_token, album) => album === 'Album 0' ? { ambiguous: true } : { id: album });
+    await expect(syncPlaylistsFromEmails()).rejects.toThrow('incomplete');
+    expect(moveEmailToTrash).not.toHaveBeenCalled();
+  }, 20000);
+
+  it('keeps equal UIDs from different source folders separate', async () => {
+    vi.stubEnv('IMAP_MAILBOX', 'NewMusicDigest');
+    extractAlbumArtistPairs.mockReturnValue(pairs(10));
+    await expect(syncPlaylistsFromEmails()).resolves.toBeUndefined();
+    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42, 'NewMusicDigest');
+    expect(moveEmailToTrash).toHaveBeenCalledWith(123, 42, 'INBOX');
+  });
 
   it('reports an unsuccessful mail move as incomplete', async () => {
     extractAlbumArtistPairs.mockReturnValue(pairs(10));

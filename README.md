@@ -160,6 +160,14 @@ Pitchfork Best Albums - YYYY-MM-DD
 4. **Playlist Creation**: Creates a new playlist or updates an existing one
 5. **Album Addition**: Adds found albums to the playlist, avoiding duplicates
 
+The configured `IMAP_MAILBOX` and INBOX are both checked. Once all ten entries
+are parsed, tracks found are verified in the playlist; entries not found after
+retries are logged and do not prevent moving the newsletter to Trash. A
+newsletter remains in place on an ambiguous match, a technical error, an
+incomplete parse, or an unverified playlist update. Matching uses the artist
+and album from the newsletter; multiple exact editions are accepted only if
+the existing playlist identifies one or they have the same first track.
+
 ## 📝 Logging
 
 Messages include UTC timestamps. Info and debug output goes to stdout; warnings

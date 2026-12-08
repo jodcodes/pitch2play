@@ -55,13 +55,13 @@ export function openImapConnection() {
  * Fetch all matching Pitchfork emails.
  * @returns {Promise<Array>} Array of email objects
  */
-export async function fetchAllMatchingEmails() {
+export async function fetchAllMatchingEmails(mailbox = process.env.IMAP_MAILBOX || 'INBOX') {
   const imap = await openImapConnection();
   let validityChanged = false;
   imap.on('uidvalidity', () => { validityChanged = true; });
   try {
     const box = await imapStep(imap, (resolve, reject) => {
-      imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err, selected) => (err ? reject(err) : resolve(selected)));
+      imap.openBox(mailbox, false, (err, selected) => (err ? reject(err) : resolve(selected)));
     });
     if (!Number.isInteger(box?.uidvalidity) || box.uidvalidity <= 0) throw new Error('Missing IMAP UID validity');
     const uidValidity = box.uidvalidity;
@@ -158,7 +158,7 @@ export async function fetchAllMatchingEmails() {
  * @param {number} uidValidity - UID validity from the original mailbox selection
  * @returns {Promise<boolean>} Success
  */
-export async function moveEmailToTrash(uid, uidValidity) {
+export async function moveEmailToTrash(uid, uidValidity, mailbox = process.env.IMAP_MAILBOX || 'INBOX') {
   if (!Number.isInteger(uid) || uid <= 0) {
     throw new Error(`Invalid UID: ${uid}`);
   }
@@ -168,7 +168,7 @@ export async function moveEmailToTrash(uid, uidValidity) {
   imap.on('uidvalidity', () => { validityChanged = true; });
   try {
     const box = await imapStep(imap, (resolve, reject) => {
-      imap.openBox(process.env.IMAP_MAILBOX || 'INBOX', false, (err, selected) => (err ? reject(err) : resolve(selected)));
+      imap.openBox(mailbox, false, (err, selected) => (err ? reject(err) : resolve(selected)));
     });
     if (validityChanged || box?.uidvalidity !== uidValidity) throw new Error('IMAP UID validity changed; refusing to move email');
     if (!imap.serverSupports('MOVE') && !imap.serverSupports('UIDPLUS')) {

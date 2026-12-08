@@ -50,16 +50,18 @@ export function shouldTrashEmail(totalPairs, successfulPairs) {
 async function _searchAndGetTrackUri(accessToken, album, artist, existingUris) {
   const foundAlbum = await searchAlbum(accessToken, album, artist, existingUris);
   if (!foundAlbum) return null;
-  return getAlbumFirstTrackUri(accessToken, foundAlbum.id);
+  if (foundAlbum.ambiguous) throw new Error('Album match ambiguous');
+  const uri = await getAlbumFirstTrackUri(accessToken, foundAlbum.id);
+  if (!uri) throw new Error('Album has no available first track');
+  return uri;
 }
 
 /**
  * Create Spotify playlists from Pitchfork emails.
  *
- * Emails are only moved to trash when ALL their albums were found and
- * added to Spotify. Albums that fail the initial search are retried up
- * to MAX_RETRIES times. A newsletter is kept if fewer than ten albums
- * were parsed, any album failed, or moving the email failed.
+ * Searches the configured mailbox and INBOX. A newsletter is moved when ten
+ * albums were parsed and each was verified in the playlist or not found.
+ * Ambiguous matches, technical errors and unverified tracks keep it in place.
  *
  * @returns {Promise<void>}
  * @throws {Error} If workflow fails
@@ -76,7 +78,12 @@ export async function syncPlaylistsFromEmails() {
     }
 
     logger.info('Fetching Pitchfork emails...');
-    const emails = await fetchAllMatchingEmails();
+    const mailboxes = [...new Set([process.env.IMAP_MAILBOX || 'INBOX', 'INBOX'])];
+    const emails = [];
+    for (const mailbox of mailboxes) {
+      const found = await fetchAllMatchingEmails(mailbox);
+      emails.push(...found.map((mail) => ({ ...mail, mailbox })));
+    }
 
     if (!emails || emails.length === 0) {
       logger.info('No matching emails found');
@@ -110,7 +117,7 @@ export async function syncPlaylistsFromEmails() {
       monthToPairs.set(monthStr, existing.concat(pairs));
 
       if (Number.isInteger(mail.uid) && mail.uid > 0) {
-        emailUidToPairs.set(mail.uid, { pairs, monthStr, uidValidity: mail.uidValidity });
+        emailUidToPairs.set(`${mail.mailbox}::${mail.uid}`, { uid: mail.uid, mailbox: mail.mailbox, pairs, monthStr, uidValidity: mail.uidValidity });
       } else {
         logger.warn('Email has no valid UID', { uid: mail.uid });
         incomplete = true;
@@ -127,6 +134,7 @@ export async function syncPlaylistsFromEmails() {
 
     // Track only albums verified in their target playlist.
     const successfulAlbumKeys = new Set();
+    const missingAlbumKeys = new Set();
 
     for (const [monthStr, rawPairs] of monthToPairs.entries()) {
       const pairs = uniqueBy(rawPairs, (p) => `${p.artist.toLowerCase()}::${p.album.toLowerCase()}`);
@@ -157,7 +165,7 @@ export async function syncPlaylistsFromEmails() {
           const firstTrackUri = await _searchAndGetTrackUri(accessToken, album, artist, existingUris);
           if (!firstTrackUri) {
             logger.warn('No album found', { artist, album });
-            failedPairs.push({ artist, album });
+            failedPairs.push({ artist, album, missing: true });
             continue;
           }
 
@@ -198,7 +206,7 @@ export async function syncPlaylistsFromEmails() {
           try {
             const firstTrackUri = await _searchAndGetTrackUri(accessToken, album, artist, existingUris);
             if (!firstTrackUri) {
-              stillFailed.push({ artist, album });
+              stillFailed.push({ artist, album, missing: true });
               continue;
             }
 
@@ -231,6 +239,9 @@ export async function syncPlaylistsFromEmails() {
       }
 
       if (failedPairs.length > 0) {
+        for (const pair of failedPairs) {
+          if (pair.missing) missingAlbumKeys.add(`${monthStr}::${pair.artist.toLowerCase()}::${pair.album.toLowerCase()}`);
+        }
         logger.warn('Albums not found after retries', {
           playlist: playlist.name,
           failed: failedPairs.map((p) => `${p.artist} – ${p.album}`),
@@ -242,15 +253,16 @@ export async function syncPlaylistsFromEmails() {
     const uidsToTrash = [];
     const uidsToKeep = [];
 
-    for (const [uid, { pairs, monthStr, uidValidity }] of emailUidToPairs.entries()) {
+    for (const { uid, mailbox, pairs, monthStr, uidValidity } of emailUidToPairs.values()) {
       const total = pairs.length;
       const successful = pairs.filter((p) =>
         successfulAlbumKeys.has(`${monthStr}::${p.artist.toLowerCase()}::${p.album.toLowerCase()}`),
       ).length;
 
-      if (total === EXPECTED_ALBUMS && shouldTrashEmail(total, successful)) {
-        uidsToTrash.push({ uid, uidValidity });
-        logger.info(`Email ${uid}: all ${total} albums added → trashing`);
+      const missing = pairs.filter((p) => missingAlbumKeys.has(`${monthStr}::${p.artist.toLowerCase()}::${p.album.toLowerCase()}`)).length;
+      if (total === EXPECTED_ALBUMS && shouldTrashEmail(total, successful + missing)) {
+        uidsToTrash.push({ uid, uidValidity, mailbox });
+        logger.info(`Email ${uid}: ${successful} albums verified, ${missing} not found → trashing`);
       } else {
         uidsToKeep.push(uid);
         incomplete = true;
@@ -258,10 +270,10 @@ export async function syncPlaylistsFromEmails() {
       }
     }
 
-    for (const { uid, uidValidity } of uidsToTrash) {
+    for (const { uid, uidValidity, mailbox } of uidsToTrash) {
       try {
-        beginPendingMove(uid, uidValidity, { source: process.env.IMAP_MAILBOX || 'INBOX', target: process.env.TRASH_MAILBOX || 'Deleted Messages', host: 'imap.mail.me.com', user: process.env.EMAIL_USER });
-        await moveEmailToTrash(uid, uidValidity);
+        beginPendingMove(uid, uidValidity, { source: mailbox, target: process.env.TRASH_MAILBOX || 'Deleted Messages', host: 'imap.mail.me.com', user: process.env.EMAIL_USER });
+        await moveEmailToTrash(uid, uidValidity, mailbox);
         finishPendingMove();
         logger.info('Email moved to trash', { uid });
       } catch (e) {
